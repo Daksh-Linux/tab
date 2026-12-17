@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en" translate="no">
+<head>
+<meta charset="utf-8">
+<!-- keep Chrome's auto-translate off, same as the app itself -->
+<meta name="google" content="notranslate">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>tab — privacy &amp; terms</title>
+<meta name="color-scheme" content="light">
+<meta name="theme-color" content="#f7f9f7">
+<link rel="icon" type="image/png" sizes="192x192" href="/icons/192.png">
+<script>
+// Apply the saved appearance before the first paint.
+(function () {
+  let theme = "light";
+  try { if (localStorage.getItem("tab:theme") === "dark") theme = "dark"; } catch (e) {}
+  document.documentElement.setAttribute("data-theme",theme);
+  document.querySelector('meta[name="theme-color"]').content = theme === "dark" ? "#12231e" : "#f7f9f7";
+  document.querySelector('meta[name="color-scheme"]').content = theme;
+})();
+</script>
+<link rel="stylesheet" href="/tab.css">
+</head>
+<body>
+  <main class="legal-wrap">
+    <div class="top">
+      <a class="brand" href="/"><img src="/icons/192.png" alt=""><span>Tab</span></a>
+      <button class="themebtn" id="themeBtn" aria-label="Toggle theme"></button>
+    </div>
+    <h1>Privacy &amp; terms</h1>
+    <p class="sub">This page describes the self-hosted edition of Tab. The person running your copy controls its storage and backups.</p>
+    <section id="privacy">
+      <h2>Privacy</h2>
+      <p>Tab stores usernames, password hashes, group membership, expenses, balances and activity on the server. The <code>tab_session</code> cookie keeps you signed in.</p>
+      <p>People in a group can see expenses shared with that group. The server operator has access to stored data. Use fictional information when testing.</p>
+      <p>If you enable notifications, Tab sends encrypted messages through your browser's push service. The service can see delivery metadata.</p>
+      <p>Deleting an account signs you out. Other participants can still see names and entries in shared expense records. Ask the operator about backups and retention.</p>
+    </section>
+    <section id="terms">
+      <h2>Terms</h2>
+      <p>Tab records splits and settlements. It does not move money. Check the balances with the other participants before paying anyone.</p>
+    </section>
+    <section id="contact">
+      <h2>Contact</h2>
+      <p>Contact the operator of your installation for account and privacy requests. For a local copy, that is the person who started this server.</p>
+    </section>
+    <footer><a href="/login">&larr; back to Tab</a></footer>
+  </main>
+
+<script>
+  var SUN = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v3M12 19v3M4.2 4.2l2.1 2.1M17.7 17.7l2.1 2.1M2 12h3M19 12h3M4.2 19.8l2.1-2.1M17.7 6.3l2.1-2.1"/></svg>';
+  var MOON = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z"/></svg>';
+  var themeBtn = document.getElementById("themeBtn");
+  function paint() {
+    var t = document.documentElement.getAttribute("data-theme") || "light";
+    themeBtn.innerHTML = t === "dark" ? SUN : MOON;
+  }
+  themeBtn.onclick = function () {
+    var next = (document.documentElement.getAttribute("data-theme") || "light") === "dark"
+      ? "light" : "dark";
+    document.documentElement.setAttribute("data-theme", next);
+    try { localStorage.setItem("tab:theme", next); } catch (e) {}
+    document.querySelector('meta[name="theme-color"]')
+      .setAttribute("content", next === "light" ? "#f7f9f7" : "#12231e");
+    document.querySelector('meta[name="color-scheme"]').setAttribute("content", next);
+    paint();
+  };
+  paint();
+</script>
+</body>
+</html>

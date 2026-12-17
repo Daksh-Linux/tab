@@ -1,0 +1,1237 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="google" content="notranslate">
+<title>tab</title>
+<meta name="color-scheme" content="light">
+<meta name="theme-color" content="#f7f9f7">
+<!-- PWA manifest - tells Chrome/Android how to install tab as a standalone app -->
+<link rel="manifest" href="/manifest.json">
+<!-- iOS ignores the manifest; these are what Safari uses for "Add to Home Screen" -->
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="tab">
+<link rel="apple-touch-icon" href="/icons/192.png">
+<link rel="icon" type="image/png" sizes="192x192" href="/icons/192.png">
+<link rel="icon" type="image/png" sizes="512x512" href="/icons/512.png">
+<script>
+// Apply the saved appearance before the first paint.
+(function () {
+  let theme = "light";
+  try { if (localStorage.getItem("tab:theme") === "dark") theme = "dark"; } catch (e) {}
+  document.documentElement.setAttribute("data-theme",theme);
+  document.querySelector('meta[name="theme-color"]').content = theme === "dark" ? "#12231e" : "#f7f9f7";
+  document.querySelector('meta[name="color-scheme"]').content = theme;
+})();
+</script>
+<link rel="stylesheet" href="/tab.css">
+</head>
+<body>
+<aside class="rail"><a class="brand" href="/"><img src="/icons/192.png" alt=""><span>Tab</span></a>
+  <nav id="app-nav" aria-label="Main navigation"></nav>
+  <a href="/?tab=account" class="profile-link"><span id="profile-icon"></span><span class="ellipsis" id="profile-name"></span></a>
+</aside>
+<main class="app-main"><div class="app-frame">
+  <div class="mobile-brand"><a class="brand" href="/"><img src="/icons/192.png" alt=""><span>Tab</span></a><a href="/?tab=account" id="mobile-profile"></a></div>
+  <header class="bar" id="bar"></header><div id="view"></div>
+</div></main>
+<script src="/dashboard.js"></script>
+<script src="/analytics.js"></script>
+<div id="overlay"></div>
+<div id="toast" aria-live="polite"></div>
+
+<script>
+"use strict";
+
+// ---------------------------------------------------------------- helpers
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) =>
+  ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+// Every amount crossing the wire is an integer of minor units; only ever turn
+// it into a decimal at the moment it is drawn.
+const money = (cents, sym) => {
+  const neg = cents < 0;
+  const v = (Math.abs(cents) / 100).toLocaleString(undefined,
+    { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  return (neg ? "-" : "") + (sym || "") + v;
+};
+
+// Match the server's conversion of amounts to cents and shares to thousandths.
+function roundHalfEven(value) {
+  const floor = Math.floor(value);
+  return value - floor === 0.5 ? floor + Math.abs(floor % 2) : Math.round(value);
+}
+
+// Keep typed decimals exact until an operation produces a monetary result.
+function calculatorFraction(text) {
+  const match = /^([+-]?)(\d*)(?:\.(\d*))?(?:e([+-]?\d+))?$/i.exec(text);
+  if (!match || !(match[2] || match[3])) throw new Error("Enter a number");
+  const fraction = match[3] || "";
+  const places = fraction.length - Number(match[4] || 0);
+  if (Math.abs(places) > 512 || match[2].length + fraction.length > 512) {
+    throw new Error("Number is outside the calculator range");
+  }
+  const units = BigInt(match[1] + match[2] + fraction);
+  return places < 0 ? [units * 10n ** BigInt(-places), 1n] : [units, 10n ** BigInt(places)];
+}
+
+function calculatorResult(left, op, right) {
+  const [a, ad] = calculatorFraction(left);
+  const [b, bd] = calculatorFraction(right);
+  let numerator, denominator;
+  switch (op) {
+    case "+": numerator = a * bd + b * ad; denominator = ad * bd; break;
+    case "-": numerator = a * bd - b * ad; denominator = ad * bd; break;
+    case "*": numerator = a * b; denominator = ad * bd; break;
+    case "/":
+      if (b === 0n) throw new Error("Can't divide by zero");
+      numerator = a * bd;
+      denominator = ad * b;
+      break;
+    default: throw new Error("Choose a calculator operation");
+  }
+  // Round the exact magnitude once per operation. Half a cent rounds away from zero.
+  const negative = (numerator < 0n) !== (denominator < 0n);
+  const scaled = (numerator < 0n ? -numerator : numerator) * 100n;
+  const divisor = denominator < 0n ? -denominator : denominator;
+  let cents = scaled / divisor;
+  if (2n * (scaled % divisor) >= divisor) cents++;
+  if (cents >= 100_000_000_000_000n) throw new Error("That's too big to be an amount");
+  // In this range every integer cent fits safely in a Number for display.
+  return String(Number(negative ? -cents : cents) / 100);
+}
+
+function splitShareCents(total, participants) {
+  let weights = participants.map(p => BigInt(roundHalfEven(p.value * 1000)));
+  let pool = weights.reduce((sum, w) => sum + w, 0n);
+  if (pool === 0n) {
+    weights = weights.map(() => 1n);
+    pool = BigInt(weights.length);
+  }
+  // Integer products keep equal remainders tied even for large valid bills.
+  const products = weights.map(w => BigInt(total) * w);
+  const cents = products.map(product => Number(product / pool));
+  const ranked = products.map((product, i) => ({ i, remainder: product % pool }));
+  ranked.sort((a, b) => a.remainder === b.remainder ? a.i - b.i : (a.remainder > b.remainder ? -1 : 1));
+  const leftover = total - cents.reduce((sum, value) => sum + value, 0);
+  for (const { i } of ranked.slice(0, leftover)) cents[i]++;
+  return new Map(participants.map((p, i) => [p.member_id, cents[i]]));
+}
+
+const PALETTE = ["#7e9cd8", "#98bb6c", "#e6c384", "#e46876", "#957fb8",
+                 "#7aa89f", "#ff9e3b", "#6a9589"];
+const colorFor = (seed) => {
+  let h = 0;
+  for (const ch of String(seed)) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+  return PALETTE[h % PALETTE.length];
+};
+const initials = (name) => String(name || "?").trim().slice(0, 2).toUpperCase();
+
+const CAT_ICON = {
+  general: "\u{1F4CB}", food: "\u{1F37D}", groceries: "\u{1F6D2}", rent: "\u{1F3E0}",
+  utilities: "\u{1F4A1}", transport: "\u{1F695}", travel: "\u{2708}",
+  entertainment: "\u{1F3AC}", shopping: "\u{1F6CD}", health: "\u{1F48A}", gifts: "\u{1F381}",
+};
+
+function toast(message, bad) {
+  const el = document.createElement("div");
+  el.className = "toast" + (bad ? " bad" : "");
+  el.textContent = message;
+  $("toast").replaceChildren(el);
+  setTimeout(() => el.remove(), bad ? 4200 : 2200);
+}
+
+async function api(method, path, body) {
+  const res = await fetch("/api" + path, {
+    method,
+    headers: body ? { "Content-Type": "application/json" } : {},
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  if (res.status === 401) { location.href = "/login?next=" + encodeURIComponent(location.pathname + location.search); return; }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || "Something went wrong");
+  return data;
+}
+
+const todayISO = () => {
+  const d = new Date();
+  return new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+};
+
+function prettyDate(iso) {
+  const [y, m, d] = iso.split("-").map(Number);
+  const date = new Date(y, m - 1, d);
+  const today = new Date(); today.setHours(0, 0, 0, 0);
+  const diff = Math.round((today - date) / 86400000);
+  if (diff === 0) return "Today";
+  if (diff === 1) return "Yesterday";
+  const opts = { day: "numeric", month: "short" };
+  if (date.getFullYear() !== today.getFullYear()) opts.year = "numeric";
+  return date.toLocaleDateString(undefined, opts);
+}
+
+// ---------------------------------------------------------------- modal
+let closeModal = null;
+function modal(html, onMount) {
+  if (closeModal) closeModal();
+  const opener = document.activeElement;
+  const background = document.querySelectorAll(".rail, .app-main");
+  const back = document.createElement("div");
+  back.className = "backdrop";
+  back.innerHTML = `<div class="modal" role="dialog" aria-modal="true">${html}</div>`;
+  const dialog = back.firstElementChild;
+  const title = dialog.querySelector("h2");
+  if (title) { title.id = "dialog-title"; dialog.setAttribute("aria-labelledby", title.id); }
+  dialog.tabIndex = -1;
+  back.onclick = (e) => { if (e.target === back) close(); };
+
+  // An on-screen keyboard shrinks the *visual* viewport but leaves the layout
+  // viewport at full height, so a bottom-anchored fixed backdrop keeps hanging
+  // down behind the keys - which on the add-expense form buried the split
+  // options and the save button. Pin the backdrop to the visual viewport
+  // instead and let the modal scroll inside whatever is left above the keys.
+  const vv = window.visualViewport;
+  function fit() {
+    if (!vv) return;
+    back.style.top = vv.offsetTop + "px";
+    back.style.bottom = "auto";
+    back.style.height = vv.height + "px";
+    // A shortfall this big is a keyboard, not a browser chrome bar collapsing.
+    back.classList.toggle("kb", window.innerHeight - vv.height > 120);
+  }
+  if (vv) {
+    vv.addEventListener("resize", fit);
+    vv.addEventListener("scroll", fit);
+  }
+
+  function close() {
+    back.remove(); closeModal = null;
+    background.forEach(el => el.inert = false);
+    if (opener?.isConnected) opener.focus({preventScroll:true});
+    document.removeEventListener("keydown", onKey);
+    if (vv) { vv.removeEventListener("resize", fit); vv.removeEventListener("scroll", fit); }
+  }
+  function onKey(e) { if (e.key === "Escape") close(); }
+  document.addEventListener("keydown", onKey);
+
+  // Whatever gained focus is what the person is about to type into, so keep it
+  // in the middle of the strip rather than tight against the keyboard.
+  back.addEventListener("focusin", (e) => {
+    if (!back.classList.contains("kb")) return;
+    setTimeout(() => e.target.scrollIntoView({ block: "center", behavior: "smooth" }), 50);
+  });
+
+  $("overlay").replaceChildren(back);
+  background.forEach(el => el.inert = true);
+  closeModal = close;
+  fit();
+  if (onMount) onMount(back.firstElementChild, close);
+  const first = back.querySelector("input, select, textarea");
+  if (first && !matchMedia("(pointer: coarse)").matches) first.focus();
+  else dialog.focus({preventScroll:true});
+  return close;
+}
+
+// ---------------------------------------------------------------- theme
+const currentTheme = () => document.documentElement.getAttribute("data-theme") || "light";
+
+function applyTheme(t) {
+  document.documentElement.setAttribute("data-theme", t);
+  try { localStorage.setItem("tab:theme", t); } catch (e) {}
+  const mc = document.querySelector('meta[name="theme-color"]');
+  if (mc) mc.setAttribute("content", t === "light" ? "#f7f9f7" : "#12231e");
+  const cs = document.querySelector('meta[name="color-scheme"]');
+  if (cs) cs.setAttribute("content", t);
+}
+
+// ---------------------------------------------------------------- state
+let viewVersion = 0;
+const state = { me: null, meta: null, group: null };
+
+// ---------------------------------------------------------------- routing
+function route() {
+  if (closeModal) closeModal();
+  const path = location.pathname;
+  let m;
+  if ((m = path.match(/^\/g\/(\d+)$/))) return showGroup(Number(m[1]));
+  if ((m = path.match(/^\/join\/([\w-]+)$/))) return showDashboard().then(() => joinFlow(m[1]));
+  return showDashboard();
+}
+function go(path) { history.pushState({}, "", path); window.scrollTo(0,0); route(); }
+window.onpopstate = route;
+
+async function wirePushButton() {
+  const button = $("btn-push");
+  if (!("serviceWorker" in navigator) || !("PushManager" in window) ||
+      !("Notification" in window)) return;
+  try {
+    const registration = await navigator.serviceWorker.ready;
+    const settings = await api("GET", "/push");
+    let subscription = await registration.pushManager.getSubscription();
+    let enabled = subscription && settings.endpoints.includes(subscription.endpoint);
+    button.hidden = false;
+    button.textContent = enabled ? "disable notifications" : "enable notifications";
+    button.onclick = async () => {
+      button.disabled = true;
+      try {
+        if (enabled) {
+          await api("POST", "/push/unsubscribe", { endpoint: subscription.endpoint });
+          await subscription.unsubscribe();
+          subscription = null;
+          enabled = false;
+        } else {
+          if (Notification.permission !== "granted") {
+            const permission = await Notification.requestPermission();
+            if (permission !== "granted") throw new Error("Notifications are blocked in this browser");
+          }
+          if (subscription && !settings.endpoints.includes(subscription.endpoint)) {
+            await subscription.unsubscribe();
+            subscription = null;
+          }
+          if (!subscription) {
+            const key = settings.public_key.replace(/-/g, "+").replace(/_/g, "/");
+            const bytes = Uint8Array.from(atob(key), (c) => c.charCodeAt(0));
+            subscription = await registration.pushManager.subscribe({
+              userVisibleOnly: true, applicationServerKey: bytes });
+          }
+          await api("POST", "/push", { subscription: subscription.toJSON() });
+          enabled = true;
+        }
+        button.textContent = enabled ? "disable notifications" : "enable notifications";
+        toast(enabled ? "Notifications enabled" : "Notifications disabled");
+      } catch (err) { toast(err.message, true); }
+      finally { button.disabled = false; }
+    };
+  } catch (err) { button.hidden = true; }
+}
+
+function newGroupModal() {
+  modal(`
+    <h2>new group</h2>
+    <div class="fldwrap"><label class="fld" for="g-name">group name</label>
+      <input id="g-name" placeholder="Flat 3B, Goa trip…" maxlength="80"></div>
+    <div class="fldwrap"><label class="fld" for="g-people">people (one per line, besides you)</label>
+      <textarea id="g-people" rows="4" placeholder="Priya&#10;Ravi"></textarea></div>
+    <div class="btnrow"><button class="primary" id="g-save">create</button>
+      <button class="ghost" id="g-cancel">cancel</button></div>`,
+  (root, close) => {
+    root.querySelector("#g-cancel").onclick = close;
+    root.querySelector("#g-save").onclick = async (e) => {
+      const name = root.querySelector("#g-name").value.trim();
+      if (!name) return toast("Give the group a name", true);
+      e.target.disabled = true;
+      try {
+        const members = root.querySelector("#g-people").value
+          .split("\n").map((s) => s.trim()).filter(Boolean);
+        const res = await api("POST", "/groups", { name, members });
+        close();
+        go("/g/" + res.id);
+      } catch (err) { toast(err.message, true); e.target.disabled = false; }
+    };
+  });
+}
+
+function deleteAccountModal() {
+  modal(`
+    <h2 style="color:var(--red)">delete account</h2>
+    <p style="font-size:13.5px;line-height:1.7;margin:0 0 12px">
+      This deletes your login and logs you out everywhere. It can't be undone.
+    </p>
+    <p class="dim" style="font-size:13px;line-height:1.7;margin:0 0 12px">
+      Your name stays in groups you shared with other people, as an ordinary
+      name rather than an account — otherwise everyone else's balance would
+      change to cover your share of things you'd already split. Any balance you
+      owe or are owed stays against that name. Groups only you were in are
+      deleted with the account.
+    </p>
+    <div class="fldwrap"><label class="fld" for="d-pw">confirm your password</label>
+      <input id="d-pw" type="password" autocomplete="current-password"></div>
+    <div class="btnrow">
+      <button class="danger" id="d-go">delete my account</button>
+      <button class="ghost" id="d-cancel">cancel</button>
+    </div>`,
+  (root, close) => {
+    root.querySelector("#d-cancel").onclick = close;
+    const go = async (ev) => {
+      const password = root.querySelector("#d-pw").value;
+      if (!password) return toast("Enter your password to confirm", true);
+      ev.target.disabled = true;
+      try {
+        await api("POST", "/account/delete", { password });
+        location.href = "/login";
+      } catch (err) { toast(err.message, true); ev.target.disabled = false; }
+    };
+    root.querySelector("#d-go").onclick = go;
+    root.querySelector("#d-pw").onkeydown = (e) => {
+      if (e.key === "Enter") root.querySelector("#d-go").click();
+    };
+  });
+}
+
+function addFriendModal() {
+  modal(`
+    <h2>add a friend</h2>
+    <p class="dim" style="font-size:14px;line-height:1.6;margin-top:0">
+      They need a tab account. Once they accept, the two of you get a shared
+      ledger and can add expenses to each other without making a group.
+    </p>
+    <div class="fldwrap"><label class="fld" for="f-user">their username</label>
+      <input id="f-user" autocapitalize="none" spellcheck="false" maxlength="20"
+             placeholder="priya"></div>
+    <div class="btnrow"><button class="primary" id="f-send">send request</button>
+      <button class="ghost" id="f-cancel">cancel</button></div>`,
+  (root, close) => {
+    root.querySelector("#f-cancel").onclick = close;
+    const send = async (ev) => {
+      const username = root.querySelector("#f-user").value.trim().toLowerCase();
+      if (!username) return toast("Enter their username", true);
+      ev.target.disabled = true;
+      try {
+        const res = await api("POST", "/friends/request", { username });
+        close();
+        toast(res.status === "accepted"
+          ? "You're now friends with " + username
+          : "Request sent to " + username);
+        showDashboard();
+      } catch (err) { toast(err.message, true); ev.target.disabled = false; }
+    };
+    root.querySelector("#f-send").onclick = send;
+    root.querySelector("#f-user").onkeydown = (e) => {
+      if (e.key === "Enter") root.querySelector("#f-send").click();
+    };
+  });
+}
+
+function joinFlow(prefill) {
+  modal(`
+    <h2>join a group</h2>
+    <div class="fldwrap"><label class="fld" for="j-code">invite code</label>
+      <input id="j-code" class="mono" style="text-transform:uppercase;letter-spacing:.12em"
+             maxlength="8" value="${esc(prefill)}" placeholder="ABCD2345"></div>
+    <div id="j-who"></div>
+    <div class="btnrow"><button class="primary" id="j-go">join</button>
+      <button class="ghost" id="j-cancel">cancel</button></div>`,
+  (root, close) => {
+    root.querySelector("#j-cancel").onclick = close;
+    const codeEl = root.querySelector("#j-code");
+    const who = root.querySelector("#j-who");
+    let claimId = null;
+
+    // Once the code is complete, show who's already in the group so the joiner
+    // can say "that one is me" instead of appearing twice.
+    const peek = async () => {
+      const code = codeEl.value.trim().toUpperCase();
+      who.innerHTML = "";
+      claimId = null;
+      if (code.length < 6) return;
+      try {
+        const prev = await api("POST", "/groups/preview", { code });
+        if (!prev.unclaimed.length) {
+          who.innerHTML = `<p class="dim">Joining <b>${esc(prev.name)}</b>.</p>`;
+          return;
+        }
+        who.innerHTML = `<div class="fldwrap"><label class="fld">Which one are you in ${esc(prev.name)}?</label>
+          <select id="j-claim"><option value="">— I'm someone new —</option>
+          ${prev.unclaimed.map((m) => `<option value="${m.id}">${esc(m.name)}</option>`).join("")}
+          </select></div><p class="quiet">Claiming a name adds the other people on your two-person bills as friends. Eligible bills move to your private tabs.</p>`;
+        const match = prev.unclaimed.find(m => m.name.toLowerCase() === state.me);
+        if (match) { who.querySelector("#j-claim").value = match.id; claimId = match.id; }
+        who.querySelector("#j-claim").onchange = (e) => { claimId = e.target.value || null; };
+      } catch (err) { who.innerHTML = `<p class="red">${esc(err.message)}</p>`; }
+    };
+    codeEl.oninput = peek;
+    if (prefill) peek();
+
+    root.querySelector("#j-go").onclick = async (e) => {
+      e.target.disabled = true;
+      try {
+        const res = await api("POST", "/groups/join", {
+          code: codeEl.value.trim().toUpperCase(),
+          claim_member_id: claimId,
+        });
+        close();
+        go("/g/" + res.id);
+      } catch (err) { toast(err.message, true); e.target.disabled = false; }
+    };
+  });
+}
+
+// ---------------------------------------------------------------- group
+async function showGroup(id) {
+  const ticket = ++viewVersion;
+  shell("groups");
+  $("bar").innerHTML = "";
+  $("view").innerHTML = `<p class="empty">Loading…</p>`;
+  let g;
+  try { g = await api("GET", "/groups/" + id); }
+  catch (err) { if (ticket === viewVersion) $("view").innerHTML = `<p class="empty">${esc(err.message)}</p>`; return; }
+  if (!g || ticket !== viewVersion) return;
+  state.group = g;
+
+  const byId = Object.fromEntries(g.members.map((m) => [m.id, m]));
+  const nameOf = (mid) => byId[mid]?.name || "someone";
+  const me = g.my_member_id;
+
+  // A pair ledger is titled by the other person, not by the "a & b" name the
+  // server stores - you think of it as "me and Priya", not as a group.
+  const other = g.kind === "pair" ? g.members.find((m) => m.id !== me) : null;
+  shell(other ? "friends" : "groups");
+  document.title = (other ? other.name : g.name) + " · Tab";
+  $("bar").innerHTML = `<button class="back" id="btn-back" aria-label="Back to ${other ? "friends" : "groups"}">${icon("back")}</button>
+    <div class="grow"><h1>${esc(other ? other.name : g.name)}</h1>
+    <div class="subhead">${other ? "Personal tab" : g.members.length + " members"}</div></div>
+    <button class="iconbtn" id="btn-settings" aria-label="Settings">${icon("settings")}</button>`;
+  $("btn-back").onclick = () => go(tabLink(other ? "friends" : "groups"));
+  $("btn-settings").onclick = () => (other ? pairSettingsModal(g, other) : settingsModal(g));
+  const showAnalytics = g.kind === "group" && new URLSearchParams(location.search).get("view") === "analytics";
+  const groupNav = g.kind === "group" ? `<nav class="group-views" aria-label="Group views">
+    <a href="/g/${g.id}" ${showAnalytics ? "" : 'aria-current="page"'}>${icon("activity")} Activity</a>
+    <a href="/g/${g.id}?view=analytics" ${showAnalytics ? 'aria-current="page"' : ""}>${icon("chart")} Analytics</a></nav>` : "";
+  if (showAnalytics) {
+    document.title = "Analytics · " + g.name + " · Tab";
+    $("view").innerHTML = groupNav + '<div id="group-analytics"></div>';
+    renderGroupAnalytics($("group-analytics"), g);
+    return;
+  }
+
+  const myBal = g.balances[String(me)] || 0;
+
+  const settle = g.settle_up.map((p) => `
+    <div class="settle">
+      <div class="chip" style="background:${colorFor(nameOf(p.from))}">${esc(initials(nameOf(p.from)))}</div>
+      <div class="grow ellipsis">
+        <b>${p.from === me ? "You" : esc(nameOf(p.from))}</b>
+        <span class="arrow">→</span> ${p.to === me ? "you" : esc(nameOf(p.to))}
+      </div>
+      <div class="amt">${esc(money(p.amount, g.symbol))}</div>
+      <button class="ghost" data-settle="${p.from}:${p.to}:${p.amount}"
+              style="padding:7px 12px;font-size:13px">settle</button>
+    </div>`).join("");
+
+  const balances = g.members.map((m) => `
+    <div class="brow">
+      <div class="chip" style="background:${colorFor(m.name)}">${esc(initials(m.name))}</div>
+      <div class="grow ellipsis">${esc(m.name)}${m.id === me ? " (you)" : ""}</div>
+      <div class="amt ${m.balance > 0 ? "green" : m.balance < 0 ? "red" : "dim"}">
+        ${m.balance === 0 ? "settled" : money(m.balance, g.symbol)}</div>
+    </div>`).join("");
+
+  // Expenses and settlements share one timeline - what you want to see is the
+  // whole history of the group in order, not two separate lists.
+  const items = [
+    ...g.expenses.map((e) => ({ kind: "expense", date: e.spent_on, id: e.id, data: e })),
+    ...g.settlements.map((s) => ({ kind: "settlement", date: s.settled_on, id: s.id, data: s })),
+  ].sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : b.id - a.id));
+
+  // Bucket by day first, then render each day as one card - simpler to reason
+  // about than opening and closing tags while walking a flat list.
+  const days = [];
+  for (const item of items) {
+    if (!days.length || days[days.length - 1].date !== item.date) {
+      days.push({ date: item.date, items: [] });
+    }
+    days[days.length - 1].items.push(item);
+  }
+
+  const renderItem = (item) => {
+    if (item.kind === "expense") {
+      const e = item.data;
+      const myPaid = e.payers.filter((p) => p.member_id === me).reduce((a, p) => a + p.amount, 0);
+      const myOwed = e.splits.filter((s) => s.member_id === me).reduce((a, s) => a + s.amount, 0);
+      const delta = myPaid - myOwed;
+      const payerText = e.payers.length === 1
+        ? (e.payers[0].member_id === me ? "You paid" : esc(nameOf(e.payers[0].member_id)) + " paid")
+        : `${e.payers.length} people paid`;
+      return `
+        <button class="exp" data-expense="${e.id}">
+          <div class="cat">${CAT_ICON[e.category] || CAT_ICON.general}</div>
+          <div class="grow">
+            <div class="d ellipsis">${esc(e.description)}</div>
+            <div class="s ellipsis">${payerText} ${esc(money(e.amount, g.symbol))}</div>
+            ${e.settlement_group ? `<div class="s">Settles through ${esc(e.settlement_group)}</div>` : ""}
+          </div>
+          <div class="amt ${delta > 0 ? "green" : delta < 0 ? "red" : "dim"}">
+            ${delta === 0 ? "—" : (delta > 0 ? "you lent " : "you borrowed ") +
+              money(Math.abs(delta), g.symbol)}</div>
+        </button>`;
+    }
+    const s = item.data;
+    return `
+      <button class="exp" data-settlement="${s.id}">
+        <div class="cat">\u{1F91D}</div>
+        <div class="grow">
+          <div class="d ellipsis">${s.from_member === me ? "You" : esc(nameOf(s.from_member))}
+            paid ${s.to_member === me ? "you" : esc(nameOf(s.to_member))}</div>
+          <div class="s ellipsis">${esc(s.note || "settling up")}</div>
+        </div>
+        <div class="amt dim">${esc(money(s.amount, g.symbol))}</div>
+      </button>`;
+  };
+
+  const timeline = days.map((day) => `
+    <div class="daygroup">${esc(prettyDate(day.date))}</div>
+    <div class="card">${day.items.map(renderItem).join("")}</div>`).join("");
+
+  $("view").innerHTML = `
+    ${groupNav}<div class="group-balance">${thumb(other ? other.name : g.name, !!other)}<div class="grow">
+      <small>${myBal > 0 ? "You are owed" : myBal < 0 ? "You owe" : "Your balance"}</small>
+      <strong>${money(Math.abs(myBal),g.symbol)}</strong></div>
+      <button class="ghost" id="btn-settleup">Settle up</button></div>
+    <div class="dashboard-grid group-content"><section class="main-col"><h2>Activity</h2>
+      ${timeline || '<p class="empty">Add the first expense to this tab.</p>'}</section><aside>
+      <h2 class="section-title">Balances</h2><div class="card">${balances}</div>
+      ${g.settles_private_history ? '<p class="quiet">These balances include older bills shown in private tabs.</p>' : ""}
+      ${settle ? `<h2 class="section-title">Suggested payments</h2><div class="card">${settle}</div>` : ""}
+      </aside></div><button class="fab" id="fab">${icon("add")} Add expense</button>`;
+  $("fab").onclick = () => expenseModal(g, null);
+  $("btn-settleup").onclick = () => settleModal(g, null);
+  $("view").querySelectorAll("[data-settle]").forEach((el) => {
+    el.onclick = () => {
+      const [from, to, amount] = el.dataset.settle.split(":").map(Number);
+      settleModal(g, { from, to, amount });
+    };
+  });
+  $("view").querySelectorAll("[data-expense]").forEach((el) => {
+    el.onclick = () => {
+      const e = g.expenses.find((x) => x.id === Number(el.dataset.expense));
+      expenseModal(g, e);
+    };
+  });
+  $("view").querySelectorAll("[data-settlement]").forEach((el) => {
+    el.onclick = () => {
+      const s = g.settlements.find((x) => x.id === Number(el.dataset.settlement));
+      viewSettlement(g, s, nameOf);
+    };
+  });
+  const intent = new URLSearchParams(location.search);
+  if (intent.has("add") || intent.has("entry")) {
+    history.replaceState({}, "", location.pathname);
+    if (intent.get("add") === "1") expenseModal(g, null);
+    else {
+      const match = /^(expense|settlement)-(\d+)$/.exec(intent.get("entry") || "");
+      if (match) $("view").querySelector(`[data-${match[1]}="${match[2]}"]`)?.click();
+    }
+  }
+
+}
+
+// ---------------------------------------------------------------- expense form
+function expenseModal(g, existing) {
+  const me = g.my_member_id;
+  const cats = state.meta.categories
+    .map((c) => `<option value="${c}">${(CAT_ICON[c] || "")} ${c}</option>`).join("");
+  const payerOpts = g.members
+    .map((m) => `<option value="${m.id}">${esc(m.name)}${m.id === me ? " (you)" : ""}</option>`).join("");
+  const multiplePayers = existing?.payers.length > 1;
+
+  modal(`
+    <div class="modal-head expense-head">
+      <span class="thumb mint">${icon("activity")}</span><h2>${existing ? "Edit expense" : "Add expense"}</h2>
+      ${existing ? `<button class="iconbtn" id="x-del" style="color:var(--red)">delete</button>` : ""}
+    </div>
+    ${existing?.settlement_group ? `<p class="fldwrap quiet">This expense settles through ${esc(existing.settlement_group)}.</p>` : ""}
+    <div class="fldwrap"><label class="fld" for="x-desc">Description</label>
+      <input id="x-desc" maxlength="200" placeholder="Groceries, taxi, rent…"></div>
+    <div class="two">
+      <div class="fldwrap"><label class="fld" for="x-amt">amount (${esc(g.symbol)})</label>
+        <div class="row" style="gap:6px">
+          <input id="x-amt" class="grow" type="text" inputmode="decimal" placeholder="0.00">
+          <button class="calcbtn" id="x-calcbtn" aria-controls="x-calc" aria-expanded="false"
+            aria-label="calculator" title="calculator">=</button>
+        </div></div>
+      <div class="fldwrap"><label class="fld" for="x-date">date</label>
+        <input id="x-date" type="date"></div>
+    </div>
+    <div class="calc" id="x-calc" hidden>
+      <div class="calc-tape" id="x-calc-tape"></div>
+      <div class="calc-out" id="x-calc-out">0</div>
+      <div class="calc-keys" id="x-calc-keys">
+        <button class="fn" data-k="clear">C</button>
+        <button class="fn" data-k="back">⌫</button>
+        <button class="op" data-k="/">÷</button>
+        <button class="op" data-k="*">×</button>
+        <button data-k="7">7</button>
+        <button data-k="8">8</button>
+        <button data-k="9">9</button>
+        <button class="op" data-k="-">−</button>
+        <button data-k="4">4</button>
+        <button data-k="5">5</button>
+        <button data-k="6">6</button>
+        <button class="op" data-k="+">+</button>
+        <button data-k="1">1</button>
+        <button data-k="2">2</button>
+        <button data-k="3">3</button>
+        <button class="eq" data-k="=">=</button>
+        <button class="wide" data-k="0">0</button>
+        <button data-k=".">.</button>
+      </div>
+    </div>
+    <div class="two">
+      <div class="fldwrap">${multiplePayers
+        ? `<span class="fld">paid by (${esc(g.symbol)})</span>${g.members.map(m => {
+            const paid = existing.payers.find(p => p.member_id === m.id);
+            return `<label>${esc(m.name)}<input data-payer="${m.id}" inputmode="decimal"
+              placeholder="0.00" value="${paid ? (paid.amount / 100).toFixed(2) : ""}"></label>`;
+          }).join("")}`
+        : `<label class="fld" for="x-paid">paid by</label><select id="x-paid">${payerOpts}</select>`}
+      </div>
+      <div class="fldwrap"><label class="fld" for="x-cat">category</label>
+        <select id="x-cat">${cats}</select></div>
+    </div>
+    <div class="fldwrap">
+      <label class="fld">split</label>
+      <div class="seg" id="x-seg">
+        <button data-t="equal" aria-selected="true">equally</button>
+        <button data-t="exact" aria-selected="false">exact</button>
+        <button data-t="percent" aria-selected="false">%</button>
+        <button data-t="shares" aria-selected="false">shares</button>
+      </div>
+    </div>
+    <div id="x-people"></div>
+    <div class="remain" id="x-remain"></div>
+    <p class="quiet" id="x-route" aria-live="polite" hidden></p>
+    <div class="btnrow" style="margin-top:16px">
+      <button class="primary" id="x-save">${existing ? "save" : "add expense"}</button>
+      <button class="ghost" id="x-cancel">cancel</button>
+    </div>`,
+  (root, close) => {
+    const q = (sel) => root.querySelector(sel);
+    let splitType = existing?.split_type || "equal";
+    // member id -> {on: bool, value: string}
+    const picked = {};
+    for (const m of g.members) picked[m.id] = { on: true, value: "" };
+
+    if (existing) {
+      q("#x-desc").value = existing.description;
+      q("#x-amt").value = (existing.amount / 100).toFixed(2);
+      q("#x-date").value = existing.spent_on;
+      q("#x-cat").value = existing.category;
+      if (!multiplePayers) q("#x-paid").value = String(existing.payers[0].member_id);
+      for (const m of g.members) picked[m.id].on = false;
+      for (const p of existing.participants) {
+        picked[p.member_id] = { on: true, value: String(p.value) };
+      }
+    } else {
+      q("#x-date").value = todayISO();
+      q("#x-paid").value = String(me);
+    }
+
+    const totalCents = () => Math.round((parseFloat(q("#x-amt").value) || 0) * 100);
+    const selectedInputs = () => g.members.filter(m => picked[m.id].on)
+      .map(m => ({ member_id: m.id, value: parseFloat(picked[m.id].value) || 0 }));
+    const originalSelection = JSON.stringify(selectedInputs());
+    let initial = null;
+
+    function expenseRoute() {
+      if (g.kind !== "group" || g.members.length <= 2) return "group";
+      const form = readForm();
+      if (existing && (!initial || ["payers","paid_by","split_type","participants"].every(key =>
+          JSON.stringify(form[key]) === JSON.stringify(initial[key])))) return "group";
+      const included = new Set(multiplePayers ? form.payers.filter(p=>p.amount>0).map(p=>p.member_id) : [form.paid_by]);
+      for (const p of selectedInputs()) {
+        if (splitType === "equal" || p.value > 0) included.add(p.member_id);
+      }
+      if (included.size !== 2) return "group";
+      const pair = g.members.filter(m => included.has(m.id));
+      return pair.every(m => m.username) ? "private" : "guest";
+    }
+
+    function showRoute() {
+      const route = expenseRoute();
+      const hint = q("#x-route");
+      hint.hidden = route === "group";
+      hint.textContent = route === "guest"
+        ? "A guest is on this bill. Everyone in the group can see it until both people have joined. They’ll then become friends. Bills move to their private tab unless a group payment can’t be matched."
+        : route === "private" ? "Only the two people on this bill will see it in their private tab." : "";
+    }
+    if (multiplePayers) root.querySelectorAll("[data-payer]").forEach(el => el.oninput = showRoute);
+    else q("#x-paid").onchange = showRoute;
+
+    function renderPeople() {
+      const showValues = splitType !== "equal";
+      const unit = { exact: g.symbol, percent: "%", shares: "×" }[splitType] || "";
+      q("#x-people").innerHTML = g.members.map((m) => `
+        <div class="prow">
+          <input type="checkbox" data-on="${m.id}" ${picked[m.id].on ? "checked" : ""}>
+          <div class="grow ellipsis">${esc(m.name)}${m.id === me ? " (you)" : ""}</div>
+          ${showValues ? `<input class="val" data-val="${m.id}" inputmode="decimal"
+             placeholder="${unit}" value="${esc(picked[m.id].value)}"
+             ${picked[m.id].on ? "" : "disabled"}>` : ""}
+        </div>`).join("");
+      q("#x-people").querySelectorAll("[data-on]").forEach((el) => {
+        el.onchange = () => { picked[el.dataset.on].on = el.checked; renderPeople(); };
+      });
+      q("#x-people").querySelectorAll("[data-val]").forEach((el) => {
+        el.oninput = () => { picked[el.dataset.val].value = el.value; renderRemain(); };
+      });
+      renderRemain();
+    }
+
+    // A live running total, so nobody discovers their percentages add to 97
+    // only after hitting save.
+    function renderRemain() {
+      showRoute();
+      const on = g.members.filter((m) => picked[m.id].on);
+      const total = totalCents();
+      const el = q("#x-remain");
+      if (!on.length) { el.innerHTML = `<span class="red">Pick at least one person.</span>`; return; }
+      if (splitType === "equal") {
+        const each = on.length ? Math.floor(total / on.length) : 0;
+        el.innerHTML = `<span class="dim">${money(each, g.symbol)} each across ${on.length} ${
+          on.length === 1 ? "person" : "people"}${total % on.length ? " (odd units spread out)" : ""}</span>`;
+        return;
+      }
+      const sum = on.reduce((a, m) => a + (parseFloat(picked[m.id].value) || 0), 0);
+      if (splitType === "exact") {
+        const diff = total - Math.round(sum * 100);
+        el.innerHTML = diff === 0
+          ? `<span class="green">Adds up exactly.</span>`
+          : `<span class="red">${money(Math.abs(diff), g.symbol)} ${diff > 0 ? "left to assign" : "over"}.</span>`;
+      } else if (splitType === "percent") {
+        const diff = Math.round((100 - sum) * 100) / 100;
+        el.innerHTML = diff === 0
+          ? `<span class="green">100% assigned.</span>`
+          : `<span class="red">${diff > 0 ? diff + "% left" : Math.abs(diff) + "% over"}.</span>`;
+      } else {
+        const inputs = selectedInputs();
+        const cents = roundHalfEven((parseFloat(q("#x-amt").value) || 0) * 100);
+        if (!Number.isSafeInteger(cents) || cents < 0 ||
+            inputs.some(p => p.value < 0 || !Number.isFinite(p.value * 1000))) {
+          el.textContent = "Enter a valid amount and nonnegative shares.";
+          return;
+        }
+        if (sum <= 0) { el.textContent = "Give someone a share."; return; }
+        // An untouched split keeps its booked cents. An amount-only edit uses
+        // the original participant order, which determines who gets a tied cent.
+        const sameSplit = existing?.split_type === "shares" && JSON.stringify(inputs) === originalSelection;
+        const amounts = sameSplit && cents === existing.amount
+          ? new Map(existing.splits.map(s => [s.member_id, s.amount]))
+          : splitShareCents(cents, sameSplit ? existing.participants : inputs);
+        el.innerHTML = `<span class="dim">${on.map(m => esc(m.name) + " " +
+          money(amounts.get(m.id) || 0, g.symbol)).join(" · ")}</span>`;
+      }
+    }
+
+    q("#x-seg").querySelectorAll("button").forEach((b) => {
+      b.onclick = () => {
+        if (b.dataset.t === splitType) return;
+        splitType = b.dataset.t;
+        q("#x-seg").querySelectorAll("button").forEach((x) =>
+          x.setAttribute("aria-selected", String(x === b)));
+        // Seed sensible defaults so switching mode isn't a blank form.
+        const on = g.members.filter((m) => picked[m.id].on);
+        if (splitType === "shares") for (const m of on) picked[m.id].value = "1";
+        if (splitType === "percent") {
+          const even = on.length ? (100 / on.length) : 0;
+          for (const m of on) picked[m.id].value = even.toFixed(2);
+        }
+        if (splitType === "exact") {
+          const total = totalCents();
+          for (const m of on) picked[m.id].value = on.length ? (total / on.length / 100).toFixed(2) : "";
+        }
+        renderPeople();
+      };
+    });
+    // --- calculator --------------------------------------------------
+    // A scratch pad for the arithmetic that happens right before an amount is
+    // entered - three items added up, a bill halved. It is wired straight to
+    // the amount field: every keypress rewrites it, so there is no result to
+    // copy across and no second number that can disagree with the form.
+    // Every step is rounded to the cent, both because that is the only
+    // precision an amount can carry and because it keeps float dust like
+    // 0.1 + 0.2 = 0.30000000000000004 off the display.
+    const OPS = { "+": "+", "-": "−", "*": "×", "/": "÷" };
+    let acc = "0";      // the running total, waiting on `op`
+    let op = null;      // the operator typed but not yet resolved
+    let entry = "0";    // what's on the display now, as text
+    let typing = false; // false means the next digit replaces the entry
+
+    const calcReset = () => { acc = "0"; op = null; entry = "0"; typing = false; };
+
+    function calcDraw(toField) {
+      q("#x-calc-out").textContent = entry;
+      q("#x-calc-tape").textContent = op ? acc + " " + OPS[op] : "";
+      if (toField) {
+        q("#x-amt").value = entry === "0" ? "" : entry;
+        renderRemain();
+      }
+    }
+
+    function calcFinish() {
+      if (op && !typing) { toast("Enter the next number", true); return false; }
+      try {
+        entry = op ? calculatorResult(acc, op, entry) : calculatorResult(entry, "+", "0");
+      } catch (err) {
+        if (op) entry = acc;
+        typing = false;
+        calcDraw(true);
+        toast(err.message, true);
+        return false;
+      }
+      op = null;
+      typing = false;
+      calcDraw(true);
+      return true;
+    }
+
+    function calcKey(k) {
+      if (k === "clear") calcReset();
+      else if (k === "back") {
+        entry = typing ? entry.slice(0, -1) : "";
+        if (!entry) { entry = "0"; typing = false; }
+      } else if (k === ".") {
+        if (!typing) { entry = "0."; typing = true; }
+        else if (!entry.includes(".")) entry += ".";
+      } else if (k >= "0" && k <= "9") {
+        if (!typing) { entry = k; typing = true; }
+        else if (entry.replace(/[^0-9]/g, "").length < 12) entry = entry === "0" ? k : entry + k;
+      } else if (k === "=") {
+        calcFinish();
+        return;
+      } else {
+        // Chained operators resolve as you go: 2 + 3 + shows 5 before the
+        // second +, which is the whole point of adding a bill up out loud.
+        if (op && typing && !calcFinish()) return;
+        acc = entry;
+        op = k;
+        typing = false;
+      }
+      calcDraw(true);
+    }
+
+    /** Pick up whatever is already in the amount field, without rewriting it. */
+    function calcSeed() {
+      calcReset();
+      entry = q("#x-amt").value.trim() || "0";
+      calcDraw(false);
+    }
+
+    q("#x-calc-keys").onclick = (e) => {
+      const b = e.target.closest("button[data-k]");
+      if (b) calcKey(b.dataset.k);
+    };
+    q("#x-calcbtn").onclick = () => {
+      const panel = q("#x-calc");
+      const opening = panel.hidden;
+      if (!opening && !calcFinish()) return;
+      panel.hidden = !opening;
+      q("#x-calcbtn").setAttribute("aria-expanded", String(opening));
+      if (opening) {
+        calcSeed();
+        panel.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      }
+    };
+    q("#x-amt").oninput = () => {
+      // Typing in the field directly wins; resync so the pad doesn't carry a
+      // stale running total that would jump back on the next keypress.
+      if (!q("#x-calc").hidden) calcSeed();
+      renderRemain();
+    };
+
+    q("#x-seg").querySelectorAll("button").forEach(b =>
+      b.setAttribute("aria-selected", String(b.dataset.t === splitType)));
+    renderPeople();
+
+    q("#x-cancel").onclick = close;
+    if (existing) {
+      q("#x-del").onclick = async () => {
+        if (!confirm("Delete this expense?")) return;
+        try {
+          await api("DELETE", `/groups/${g.id}/expenses/${existing.id}`);
+          close(); toast("Expense deleted"); showGroup(g.id);
+        } catch (err) { toast(err.message, true); }
+      };
+    }
+
+    function readForm() {
+      const payerFields = multiplePayers
+        ? { payers: Array.from(root.querySelectorAll("[data-payer]"), el => ({
+            member_id: Number(el.dataset.payer), amount: Number(el.value)
+          })).filter(p => p.amount !== 0) }
+        : { paid_by: Number(q("#x-paid").value) };
+      return {
+        description: q("#x-desc").value.trim(),
+        amount: parseFloat(q("#x-amt").value) || 0,
+        spent_on: q("#x-date").value,
+        category: q("#x-cat").value,
+        ...payerFields,
+        split_type: splitType,
+        participants: selectedInputs(),
+      };
+    }
+
+    initial = readForm();
+    q("#x-save").onclick = async (ev) => {
+      if (!q("#x-calc").hidden && !calcFinish()) return;
+      const body = readForm();
+      if (!body.description) return toast("What was it for?", true);
+      if (body.amount <= 0) return toast("Enter an amount", true);
+      ev.target.disabled = true;
+      try {
+        let saved;
+        if (existing) {
+          const changes = Object.fromEntries(Object.entries(body).filter(([key, value]) =>
+            JSON.stringify(value) !== JSON.stringify(initial[key])));
+          if ("split_type" in changes) changes.participants = body.participants;
+          saved = await api("PATCH", `/groups/${g.id}/expenses/${existing.id}`, {...changes, expected_route: expenseRoute()});
+        } else {
+          saved = await api("POST", `/groups/${g.id}/expenses`, {...body, expected_route: expenseRoute()});
+        }
+        if (saved?.route === "private") {
+          close(); toast("Expense saved to the private tab");
+          if (saved.group_id) go("/g/" + saved.group_id); else showGroup(g.id);
+          return;
+        }
+        close();
+        toast(existing ? "Saved" : "Expense added");
+        showGroup(g.id);
+      } catch (err) { toast(err.message, true); ev.target.disabled = false; }
+    };
+  });
+}
+
+// ---------------------------------------------------------------- settle up
+function settleModal(g, prefill) {
+  const me = g.my_member_id;
+  const opts = (sel) => g.members
+    .map((m) => `<option value="${m.id}" ${m.id === sel ? "selected" : ""}>${esc(m.name)}${
+      m.id === me ? " (you)" : ""}</option>`).join("");
+  const suggestion = prefill || g.settle_up.find((p) => p.from === me || p.to === me) || null;
+
+  modal(`
+    <h2>record a payment</h2>
+    <div class="two">
+      <div class="fldwrap"><label class="fld" for="s-from">who paid</label>
+        <select id="s-from">${opts(suggestion?.from ?? me)}</select></div>
+      <div class="fldwrap"><label class="fld" for="s-to">who received</label>
+        <select id="s-to">${opts(suggestion?.to)}</select></div>
+    </div>
+    <div class="two">
+      <div class="fldwrap"><label class="fld" for="s-amt">amount (${esc(g.symbol)})</label>
+        <input id="s-amt" inputmode="decimal" value="${suggestion ? (suggestion.amount / 100).toFixed(2) : ""}"></div>
+      <div class="fldwrap"><label class="fld" for="s-date">date</label>
+        <input id="s-date" type="date" value="${todayISO()}"></div>
+    </div>
+    <div class="fldwrap"><label class="fld" for="s-note">note (optional)</label>
+      <input id="s-note" maxlength="200" placeholder="UPI, cash…"></div>
+    <div class="btnrow"><button class="primary" id="s-save">record</button>
+      <button class="ghost" id="s-cancel">cancel</button></div>`,
+  (root, close) => {
+    root.querySelector("#s-cancel").onclick = close;
+    root.querySelector("#s-save").onclick = async (ev) => {
+      const body = {
+        from_member: Number(root.querySelector("#s-from").value),
+        to_member: Number(root.querySelector("#s-to").value),
+        amount: parseFloat(root.querySelector("#s-amt").value) || 0,
+        settled_on: root.querySelector("#s-date").value,
+        note: root.querySelector("#s-note").value.trim(),
+      };
+      if (body.from_member === body.to_member) return toast("Pick two different people", true);
+      if (body.amount <= 0) return toast("Enter an amount", true);
+      ev.target.disabled = true;
+      try {
+        await api("POST", `/groups/${g.id}/settlements`, body);
+        close(); toast("Payment recorded"); showGroup(g.id);
+      } catch (err) { toast(err.message, true); ev.target.disabled = false; }
+    };
+  });
+}
+
+function viewSettlement(g, s, nameOf) {
+  modal(`
+    <h2>payment</h2>
+    <p style="line-height:1.7">
+      <b>${esc(nameOf(s.from_member))}</b> paid <b>${esc(nameOf(s.to_member))}</b>
+      <b class="mono">${esc(money(s.amount, g.symbol))}</b><br>
+      <span class="dim">${esc(prettyDate(s.settled_on))}${s.note ? " · " + esc(s.note) : ""}</span>
+    </p>
+    <div class="btnrow" style="margin-top:18px">
+      <button class="danger" id="p-del">delete</button>
+      <button class="ghost" id="p-close">close</button></div>`,
+  (root, close) => {
+    root.querySelector("#p-close").onclick = close;
+    root.querySelector("#p-del").onclick = async () => {
+      try {
+        await api("DELETE", `/groups/${g.id}/settlements/${s.id}`);
+        close(); toast("Payment removed"); showGroup(g.id);
+      } catch (err) { toast(err.message, true); }
+    };
+  });
+}
+
+// ---------------------------------------------------------------- settings
+function pairSettingsModal(g, other) {
+  const balance = g.balances[String(g.my_member_id)] || 0;
+  if (g.is_friend === false) {
+    return modal(`<h2>${esc(other.name)}</h2><p class="quiet">Only the two of you can see this private tab.</p>
+      <button class="ghost cancel" id="p-close">Close</button>`, (root, close) => {
+      root.querySelector("#p-close").onclick = close;
+    });
+  }
+
+  modal(`
+    <h2>${esc(other.name)}</h2>
+    <p class="dim" style="font-size:14px;margin-top:0">
+      Just the two of you. Expenses here don't belong to any group.
+    </p>
+    <div class="btnrow">
+      <button class="ghost" id="p-close">close</button>
+    </div>
+    <div style="border-top:1px solid var(--line);margin-top:20px;padding-top:16px">
+      <button class="danger" id="p-unfriend">remove friend</button>
+      <p class="dim" style="font-size:13px;line-height:1.6">
+        ${balance
+          ? "You'll need to settle up first — removing someone isn't a way to clear a balance."
+          : "Your history together is kept, and comes back if you add them again."}
+      </p>
+    </div>`,
+  (root, close) => {
+    root.querySelector("#p-close").onclick = close;
+    root.querySelector("#p-unfriend").onclick = async () => {
+      if (!confirm("Remove " + other.name + " as a friend?")) return;
+      try {
+        await api("POST", "/friends/remove", { username: other.username });
+        close(); toast("Removed " + other.name); go("/");
+      } catch (err) { toast(err.message, true); }
+    };
+  });
+}
+
+function settingsModal(g) {
+  const joinLink = location.origin + "/join/" + g.invite_code;
+
+  modal(`
+    <h2>group settings</h2>
+    <div class="fldwrap"><label class="fld" for="t-name">name</label>
+      <input id="t-name" value="${esc(g.name)}" maxlength="80"></div>
+
+    <label class="fld">invite code</label>
+    <div class="row" style="margin-bottom:18px">
+      <div class="code grow">${esc(g.invite_code)}</div>
+      <button class="ghost" id="t-copy">copy link</button>
+    </div>
+
+    <label class="fld">people</label>
+    <div class="card" style="padding:4px 14px" id="t-people">
+      ${g.members.map((m) => `
+        <div class="brow">
+          <div class="chip" style="background:${colorFor(m.name)}">${esc(initials(m.name))}</div>
+          <div class="grow ellipsis">${esc(m.name)}
+            ${m.username ? `<span class="dim">· ${esc(m.username)}</span>` : ``}</div>
+          ${m.id === g.my_member_id ? `<span class="dim">you</span>`
+            : `<button class="iconbtn" data-rm="${m.id}" style="color:var(--red)">remove</button>`}
+        </div>`).join("")}
+    </div>
+    <div class="row" style="margin-bottom:10px">
+      <input id="t-new" placeholder="Add someone by name" maxlength="60" class="grow">
+      <button class="ghost" id="t-add">add</button>
+    </div>
+    <div id="t-friends" style="margin-bottom:20px"></div>
+
+    <div class="btnrow">
+      <button class="primary" id="t-save">save</button>
+      <button class="ghost" id="t-archive">${g.archived ? "unarchive" : "archive"}</button>
+      <button class="ghost" id="t-close">close</button>
+    </div>
+    ${g.created_by === state.me ? `<div class="btnrow" style="margin-top:10px">
+      <button class="danger" id="t-del">delete group</button></div>` : ""}`,
+  (root, close) => {
+    const q = (sel) => root.querySelector(sel);
+    q("#t-close").onclick = close;
+
+    q("#t-copy").onclick = async () => {
+      try { await navigator.clipboard.writeText(joinLink); toast("Invite link copied"); }
+      catch { prompt("Copy this invite link:", joinLink); }
+    };
+
+    q("#t-add").onclick = async () => {
+      const name = q("#t-new").value.trim();
+      if (!name) return;
+      try {
+        await api("POST", `/groups/${g.id}/members`, { name });
+        close(); toast(name + " added"); showGroup(g.id);
+      } catch (err) { toast(err.message, true); }
+    };
+    q("#t-new").onkeydown = (e) => { if (e.key === "Enter") q("#t-add").click(); };
+
+    // Friends can be added as real accounts rather than placeholder names -
+    // they've already agreed to share expenses with you, which a typed-in name
+    // never proves. Anyone else joins with the invite code as before.
+    (async () => {
+      let list;
+      try { list = await api("GET", "/friends"); } catch { return; }
+      const already = new Set(g.members.map((m) => m.username).filter(Boolean));
+      const addable = list.friends.filter((f) => !already.has(f.username));
+      if (!addable.length) return;
+      q("#t-friends").innerHTML = `
+        <label class="fld">or add a friend</label>
+        <div class="btnrow">${addable.map((f) => `
+          <button class="ghost" data-addfriend="${esc(f.username)}"
+                  style="padding:8px 13px;font-size:13px">+ ${esc(f.username)}</button>`).join("")}</div>`;
+      q("#t-friends").querySelectorAll("[data-addfriend]").forEach((el) => {
+        el.onclick = async () => {
+          try {
+            await api("POST", `/groups/${g.id}/members`, { username: el.dataset.addfriend });
+            close(); toast(el.dataset.addfriend + " added"); showGroup(g.id);
+          } catch (err) { toast(err.message, true); }
+        };
+      });
+    })();
+
+    root.querySelectorAll("[data-rm]").forEach((el) => {
+      el.onclick = async () => {
+        try {
+          await api("DELETE", `/groups/${g.id}/members/${el.dataset.rm}`);
+          close(); toast("Removed"); showGroup(g.id);
+        } catch (err) { toast(err.message, true); }
+      };
+    });
+
+    const save = async (extra) => {
+      await api("PATCH", "/groups/" + g.id, {
+        name: q("#t-name").value.trim() || g.name,
+        archived: g.archived,
+        ...extra,
+      });
+    };
+    q("#t-save").onclick = async (ev) => {
+      ev.target.disabled = true;
+      try { await save({}); close(); toast("Saved"); showGroup(g.id); }
+      catch (err) { toast(err.message, true); ev.target.disabled = false; }
+    };
+    q("#t-archive").onclick = async () => {
+      try { await save({ archived: !g.archived }); close(); go("/"); }
+      catch (err) { toast(err.message, true); }
+    };
+    if (q("#t-del")) {
+      q("#t-del").onclick = async () => {
+        if (!confirm(`Delete "${g.name}" and all its expenses? This can't be undone.`)) return;
+        try { await api("DELETE", "/groups/" + g.id); close(); toast("Group deleted"); go("/"); }
+        catch (err) { toast(err.message, true); }
+      };
+    }
+  });
+}
+
+// ---------------------------------------------------------------- boot
+(async () => {
+  try {
+    const me = await api("GET", "/me");
+    if (!me) return;
+    state.me = me.username;
+    state.meta = { categories: me.categories };
+    route();
+  } catch (err) {
+    $("view").innerHTML = `<p class="empty">${esc(err.message)}</p>`;
+  }
+})();
+
+if ("serviceWorker" in navigator) {
+  navigator.serviceWorker.register("/sw.js").catch(() => {});
+}
+</script>
+</body>
+</html>

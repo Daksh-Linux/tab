@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="en" translate="no">
+<head>
+<meta charset="utf-8">
+<!-- keep Chrome's auto-translate off, same as the app itself -->
+<meta name="google" content="notranslate">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>tab</title>
+<meta name="color-scheme" content="light">
+<meta name="theme-color" content="#f7f9f7">
+<!-- The manifest and icons are linked here too: the login page is what an
+     installed-but-logged-out device lands on, and it has to be installable. -->
+<link rel="manifest" href="/manifest.json">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="tab">
+<link rel="apple-touch-icon" href="/icons/192.png">
+<link rel="icon" type="image/png" sizes="192x192" href="/icons/192.png">
+<script>
+// Apply the saved appearance before the first paint.
+(function () {
+  let theme = "light";
+  try { if (localStorage.getItem("tab:theme") === "dark") theme = "dark"; } catch (e) {}
+  document.documentElement.setAttribute("data-theme",theme);
+  document.querySelector('meta[name="theme-color"]').content = theme === "dark" ? "#12231e" : "#f7f9f7";
+  document.querySelector('meta[name="color-scheme"]').content = theme;
+})();
+</script>
+<link rel="stylesheet" href="/tab.css">
+</head>
+<body class="auth-page">
+  <button class="themebtn" id="themeBtn" aria-label="Toggle light/dark theme"></button>
+  <main class="auth-layout"><section class="auth-art"><a class="brand" href="/"><img src="/icons/192.png" alt=""><span>Tab</span></a><div class="bill-art" aria-hidden="true"><i></i><b><em></em><em></em><em></em></b><span>✓</span></div><h2>Split expenses with friends.</h2></section>
+  <section class="auth-form"><h1 id="title">Log in</h1>
+    <form id="form">
+      <label for="un">Username</label>
+      <input type="text" id="un" required autofocus autocapitalize="off" autocorrect="off"
+             spellcheck="false" autocomplete="username" pattern="[a-z0-9_-]{3,20}">
+      <label for="pw">Password</label>
+      <input type="password" id="pw" required autocomplete="current-password">
+      <p class="hint" id="hint" hidden>at least 8 characters.</p>
+      <button class="primary" id="btn" type="submit">Log in</button>
+    </form>
+    <div class="error" id="err"></div>
+    <div class="switch" id="switch">New here? <button type="button" id="toggle">Create an account</button></div>
+    <div class="legal">By continuing you agree to the
+      <a href="/legal">terms &amp; privacy</a></div>
+  </section></main>
+<script>
+  var SUN = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v3M12 19v3M4.2 4.2l2.1 2.1M17.7 17.7l2.1 2.1M2 12h3M19 12h3M4.2 19.8l2.1-2.1M17.7 6.3l2.1-2.1"/></svg>';
+  var MOON = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z"/></svg>';
+  var $ = function (id) { return document.getElementById(id); };
+
+  function paintThemeBtn() {
+    var t = document.documentElement.getAttribute("data-theme") || "light";
+    $("themeBtn").innerHTML = t === "dark" ? SUN : MOON;
+  }
+  $("themeBtn").onclick = function () {
+    var next = (document.documentElement.getAttribute("data-theme") || "light") === "dark"
+      ? "light" : "dark";
+    document.documentElement.setAttribute("data-theme", next);
+    try { localStorage.setItem("tab:theme", next); } catch (e) {}
+    document.querySelector('meta[name="theme-color"]')
+      .setAttribute("content", next === "light" ? "#f7f9f7" : "#12231e");
+    document.querySelector('meta[name="color-scheme"]').setAttribute("content", next);
+    paintThemeBtn();
+  };
+  paintThemeBtn();
+
+  var mode = "login";
+  function setMode(next) {
+    mode = next;
+    var signup = next === "signup";
+    $("title").textContent = signup ? "Create an account" : "Log in";
+    $("btn").textContent = signup ? "Create account" : "Log in";
+    $("pw").setAttribute("autocomplete", signup ? "new-password" : "current-password");
+    $("hint").hidden = !signup;
+    $("switch").innerHTML = signup
+      ? 'Already have an account? <button type="button" id="toggle">Log in</button>'
+      : 'New here? <button type="button" id="toggle">Create an account</button>';
+    $("toggle").onclick = function () { setMode(signup ? "login" : "signup"); };
+    $("err").classList.remove("show");
+  }
+  $("toggle").onclick = function () { setMode("signup"); };
+
+  function showError(msg) {
+    $("err").textContent = msg;
+    $("err").classList.add("show");
+  }
+
+  $("form").addEventListener("submit", function (e) {
+    e.preventDefault();
+    $("err").classList.remove("show");
+    var username = $("un").value.trim().toLowerCase();
+    var password = $("pw").value;
+    if (mode === "signup") {
+      if (!/^[a-z0-9_-]{3,20}$/.test(username)) {
+        showError("username must be 3-20 characters: lowercase letters, numbers, - or _"); return;
+      }
+      if (password.length < 8) { showError("password must be at least 8 characters"); return; }
+    }
+    $("btn").disabled = true;
+    fetch("/api/" + mode, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username: username, password: password }),
+    })
+      .then(function (res) { return res.json().then(function (d) { return { res: res, data: d }; }); })
+      .then(function (r) {
+        if (r.res.ok) {
+          // Where the user was originally headed, if a link sent them here.
+          var next = new URLSearchParams(location.search).get("next");
+          location.href = next && next.charAt(0) === "/" ? next : "/";
+        } else {
+          showError(r.data.error || "something went wrong");
+          $("btn").disabled = false;
+        }
+      })
+      .catch(function () { showError("network error"); $("btn").disabled = false; });
+  });
+</script>
+</body>
+</html>
